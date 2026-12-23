@@ -8,11 +8,13 @@ set -e # Exit on any error
 
 # Configuration
 IMAGE_NAME="ndc-python-lambda-test"
+CONNECTOR_IMAGE_NAME="ndc-python-lambda-connector-test"
 CONTAINER_NAME="ndc-python-lambda-test-container"
 CONTAINER_PORT="8080"
 HOST_PORT="8080"
-TIMEOUT=30        # seconds to wait for container to be ready
-TEMP_BUILD_DIR="" # Will be set by mktemp
+TIMEOUT=30             # seconds to wait for container to be ready
+TEMP_BUILD_DIR=""      # Will be set by mktemp
+TEMP_CONNECTOR_DIR=""  # Will be set by mktemp
 
 # Colors for output
 RED='\033[0;31m'
@@ -44,13 +46,23 @@ cleanup() {
     docker rm "${CONTAINER_NAME}" >/dev/null 2>&1 || true
   fi
 
-  # Remove image if it exists
+  # Remove images if they exist
+  if docker images --format '{{.Repository}}:{{.Tag}}' | grep -q "^${CONNECTOR_IMAGE_NAME}:latest$"; then
+    print_status "Removing image: ${CONNECTOR_IMAGE_NAME}"
+    docker rmi "${CONNECTOR_IMAGE_NAME}" >/dev/null 2>&1 || true
+  fi
+
   if docker images --format '{{.Repository}}:{{.Tag}}' | grep -q "^${IMAGE_NAME}:latest$"; then
     print_status "Removing image: ${IMAGE_NAME}"
     docker rmi "${IMAGE_NAME}" >/dev/null 2>&1 || true
   fi
 
-  # Remove temporary build directory if it exists
+  # Remove temporary build directories if they exist
+  if [ -n "${TEMP_CONNECTOR_DIR}" ] && [ -d "${TEMP_CONNECTOR_DIR}" ]; then
+    print_status "Removing temporary connector build directory: ${TEMP_CONNECTOR_DIR}"
+    rm -rf "${TEMP_CONNECTOR_DIR:?}"
+  fi
+
   if [ -n "${TEMP_BUILD_DIR}" ] && [ -d "${TEMP_BUILD_DIR}" ]; then
     print_status "Removing temporary build directory: ${TEMP_BUILD_DIR}"
     rm -rf "${TEMP_BUILD_DIR:?}"
@@ -145,12 +157,22 @@ main() {
   print_status "Building Docker image: ${IMAGE_NAME}"
   docker build -t "${IMAGE_NAME}" "${TEMP_BUILD_DIR}"
 
-  # Run the container
+  # Also build the downstream connector-definition/Dockerfile on top of the base image
+  TEMP_CONNECTOR_DIR=$(mktemp -d)
+  cp -r connector-definition/template/. "${TEMP_CONNECTOR_DIR}/"
+  cp connector-definition/.dockerignore "${TEMP_CONNECTOR_DIR}/"
+  sed "s|^FROM ghcr.io/hasura/ndc-python-lambda:v{{VERSION}}|FROM ${IMAGE_NAME}:latest|" \
+    connector-definition/Dockerfile > "${TEMP_CONNECTOR_DIR}/Dockerfile"
+
+  print_status "Building downstream connector Docker image: ${CONNECTOR_IMAGE_NAME}"
+  docker build -t "${CONNECTOR_IMAGE_NAME}" "${TEMP_CONNECTOR_DIR}"
+
+  # Run the downstream connector container
   print_status "Starting container: ${CONTAINER_NAME}"
   docker run -d \
     --name "${CONTAINER_NAME}" \
     -p "${HOST_PORT}:${CONTAINER_PORT}" \
-    "${IMAGE_NAME}"
+    "${CONNECTOR_IMAGE_NAME}"
 
   # Wait for container to be ready
   if ! wait_for_container; then
